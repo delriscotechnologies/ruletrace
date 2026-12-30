@@ -6,11 +6,16 @@ param(
 )
 Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'
 function Test-PortSpec {
-    param([string[]]$Values, [int]$Target)
+    param([string[]]$Values, [int]$Target, [string]$Protocol = 'TCP')
     foreach ($value in $Values) { foreach ($part in ($value -split ',')) {
         $part = $part.Trim()
         if ($part -eq 'Any' -or ($part -match '^\d+$' -and [int]$part -eq $Target) -or
-            ($part -match '^(\d+)-(\d+)$' -and $Target -ge [int]$Matches[1] -and $Target -le [int]$Matches[2])) { return $true }
+            ($part -match '^(\d+)-(\d+)$' -and $Target -ge [int]$Matches[1] -and $Target -le [int]$Matches[2]) -or
+            ($part -eq 'RPCEPMAP' -and $Target -eq 135) -or
+            ($part -eq 'RPC' -and $Protocol -eq 'TCP' -and $Target -ge 49152 -and $Target -le 65535) -or
+            ($part -eq 'IPHTTPS' -and $Protocol -eq 'TCP' -and $Target -eq 443) -or
+            ($part -eq 'Teredo' -and $Protocol -eq 'UDP' -and $Target -eq 3544) -or
+            ($part -eq 'Ply2Disc' -and (($Protocol -eq 'UDP' -and $Target -eq 1900) -or ($Protocol -eq 'TCP' -and $Target -eq 2869)))) { return $true }
     }}
     $false
 }
@@ -45,32 +50,46 @@ try {
     $queryErrors += @($socketErrors | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' })
     $socketRows = @(Convert-Socket $tcp 'TCP'; Convert-Socket $udp 'UDP')
     $targets = @(if ($All) { $socketRows | Select-Object Protocol, Port -Unique } else { [pscustomobject]@{ Protocol = $Protocol; Port = $Port } })
+    $inboundRules = @{}
+    foreach ($rule in @(Get-NetFirewallRule -Direction Inbound -PolicyStore ActiveStore -TracePolicyStore @firewallArgs)) {
+        $inboundRules[[string]$rule.Name] = $rule
+    }
     $portFilters = @(Get-NetFirewallPortFilter -PolicyStore ActiveStore @firewallArgs)
-    $protocolCodes = @{ TCP = '6'; UDP = '17' }; $ruleMetadata = @{}
-    $ruleRows = @(
+    $protocolCodes = @{ TCP = '6'; UDP = '17' }
+    $matchedEntries = @(
         foreach ($filter in $portFilters) {
+            $key = [string]$filter.InstanceID
+            if (-not $inboundRules.ContainsKey($key)) { continue }
             $filterProtocol = [string]$filter.Protocol
             $matchedTargets = @($targets | Where-Object {
                 $filterProtocol -in @('Any', $_.Protocol, $protocolCodes[$_.Protocol]) -and
-                (Test-PortSpec -Values @($filter.LocalPort) -Target $_.Port)
+                (Test-PortSpec -Values @($filter.LocalPort) -Target $_.Port -Protocol $_.Protocol)
             })
-            if (-not $matchedTargets.Count) { continue }
-            foreach ($rule in @($filter | Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore @firewallArgs)) {
-                if ([string]$rule.Direction -ne 'Inbound') { continue }
-                $key = [string]$rule.Name
-                if (-not $ruleMetadata.ContainsKey($key)) {
-                    $apps = @($rule | Get-NetFirewallApplicationFilter @firewallArgs); $addresses = @($rule | Get-NetFirewallAddressFilter @firewallArgs)
-                    $ruleMetadata[$key] = [pscustomobject]@{ Program = if ($apps.Count -and $apps[0].Program) { $apps.Program -join ', ' } else { 'Any' }; Remote = if ($addresses.Count -and $addresses[0].RemoteAddress) { $addresses.RemoteAddress -join ', ' } else { 'Any' } }
-                }
-                $metadata = $ruleMetadata[$key]
-                foreach ($target in $matchedTargets) {
-                    $ruleProfile = [string]$rule.Profile
-                    [pscustomobject]@{ Id = $key; Port = $target.Port; Protocol = $target.Protocol
-                        Rule = [string]$rule.DisplayName; Action = [string]$rule.Action
-                        State = if ([string]$rule.Enabled -eq 'True') { 'Enabled' } else { 'Disabled' }
-                        Profile = $ruleProfile; Applies = Test-RuleProfile $ruleProfile $activeProfiles
-                        Program = $metadata.Program; Remote = $metadata.Remote; Source = [string]$rule.PolicyStoreSourceType }
-                }
+            if ($matchedTargets.Count) { [pscustomobject]@{ Key = $key; Targets = $matchedTargets } }
+        }
+    )
+    $appByRule = @{}; $addrByRule = @{}
+    if ($matchedEntries.Count) {
+        foreach ($app in @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore @firewallArgs)) {
+            $appByRule[[string]$app.InstanceID] = $app
+        }
+        foreach ($addr in @(Get-NetFirewallAddressFilter -PolicyStore ActiveStore @firewallArgs)) {
+            $addrByRule[[string]$addr.InstanceID] = $addr
+        }
+    }
+    $ruleRows = @(
+        foreach ($entry in $matchedEntries) {
+            $key = $entry.Key; $rule = $inboundRules[$key]
+            $app = $appByRule[$key]; $addr = $addrByRule[$key]
+            $program = if ($app -and $app.Program) { $app.Program -join ', ' } else { 'Any' }
+            $remote = if ($addr -and $addr.RemoteAddress) { $addr.RemoteAddress -join ', ' } else { 'Any' }
+            $ruleProfile = [string]$rule.Profile
+            foreach ($target in $entry.Targets) {
+                [pscustomobject]@{ Id = $key; Port = $target.Port; Protocol = $target.Protocol
+                    Rule = [string]$rule.DisplayName; Action = [string]$rule.Action
+                    State = if ([string]$rule.Enabled -eq 'True') { 'Enabled' } else { 'Disabled' }
+                    Profile = $ruleProfile; Applies = Test-RuleProfile $ruleProfile $activeProfiles
+                    Program = $program; Remote = $remote; Source = [string]$rule.PolicyStoreSourceType }
             }
         }
     )
